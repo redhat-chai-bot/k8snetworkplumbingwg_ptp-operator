@@ -4659,25 +4659,17 @@ var _ = Describe("["+strings.ToLower(DesiredMode.String())+"-serial]", Serial, f
 				DeferCleanup(func() {
 					// The daemon applies the restored profile long after this
 					// call returns, and the old T-BC keeps logging LOCKED until
-					// that happens. Count clock registrations first, restore,
-					// then accept only a LOCKED status written after the new
-					// registration. Restore even when the count panics: the
-					// runner keeps the PtpConfig after the suite.
-					since := time.Now().Add(-30 * time.Minute)
+					// that happens. Capture restoreStart just before the
+					// restore so we read only the post-restore log window and
+					// detect the NEW AddClock registration with a baseline of 0.
+					// A small safety margin tolerates pod/host clock skew.
 					configBase := strings.TrimPrefix(receiverConfig, "/var/run/")
-					restored := false
-					defer func() {
-						if !restored {
-							_ = restoreConfig()
-						}
-					}()
-					addClocksBefore, baselineErr := countTBCAddClock(nodeName, configBase, since)
-					restored = true
+					restoreStart := time.Now().Add(-5 * time.Second)
 					restoreErr := restoreConfig()
-					if restoreErr == nil && baselineErr == nil && configBase != "" {
-						waitForRestoredTBCLock(nodeName, configBase, addClocksBefore, since)
+					if restoreErr == nil && configBase != "" {
+						waitForRestoredTBCLock(nodeName, configBase, restoreStart)
 					}
-					Expect(errors.Join(restoreErr, baselineErr)).NotTo(HaveOccurred())
+					Expect(restoreErr).NotTo(HaveOccurred())
 				})
 			}
 			Expect(err).NotTo(HaveOccurred())
@@ -6198,27 +6190,43 @@ func tbcDaemonLog(nodeName string, since time.Time) (string, error) {
 	return pods.GetPodLogSnapshot(pod.Namespace, pod.Name, pkg.PtpContainerName, since)
 }
 
-func countTBCAddClock(nodeName, configBase string, since time.Time) (int, error) {
-	if configBase == "" {
-		return 0, fmt.Errorf("receiver ptp4l config was not discovered on node %s", nodeName)
-	}
-	log, err := tbcDaemonLog(nodeName, since)
-	if err != nil {
-		return 0, err
-	}
-	return strings.Count(log, tbcAddClockMarker(configBase)), nil
-}
-
 // waitForRestoredTBCLock waits until the profile restore has registered a new
-// T-BC and that state machine has entered LOCKED. addClocksBefore is the
-// number of registrations already in the log before the restore call.
-func waitForRestoredTBCLock(nodeName, configBase string, addClocksBefore int, since time.Time) {
+// T-BC and that state machine has entered LOCKED. since should be captured
+// just before the restore call so only the post-restore log is scanned.
+func waitForRestoredTBCLock(nodeName, configBase string, since time.Time) {
+	var (
+		lastAddClockSeen bool
+		lastStatus       string
+		lastLogErr       error
+	)
 	Eventually(func() bool {
 		log, err := tbcDaemonLog(nodeName, since)
 		if err != nil {
+			if lastLogErr == nil || err.Error() != lastLogErr.Error() {
+				logrus.Warnf("waitForRestoredTBCLock: error reading daemon log on %s: %v", nodeName, err)
+				lastLogErr = err
+			}
 			return false
 		}
-		return tbcLockedAfterAddClock(log, configBase, addClocksBefore)
+		lastLogErr = nil
+
+		addClockSeen := strings.Contains(log, tbcAddClockMarker(configBase))
+		if addClockSeen != lastAddClockSeen {
+			logrus.Infof("waitForRestoredTBCLock: AddClock for %s seen=%v", configBase, addClockSeen)
+			lastAddClockSeen = addClockSeen
+		}
+
+		if !addClockSeen {
+			return false
+		}
+
+		status, ok := latestTBCStatus(log, configBase)
+		if ok && status != lastStatus {
+			logrus.Infof("waitForRestoredTBCLock: T-BC-STATUS for %s changed to %s", configBase, status)
+			lastStatus = status
+		}
+
+		return tbcLockedAfterAddClock(log, configBase, 0)
 	}, pkg.TimeoutIn3Minutes, 2*time.Second).Should(BeTrue(),
 		"receiver %s should re-enter LOCKED after the restored profile registers a new T-BC", configBase)
 }
